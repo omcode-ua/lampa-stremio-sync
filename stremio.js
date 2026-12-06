@@ -43,6 +43,11 @@
                 uk: 'Не вдалося запустити Stremio. Перевірте, чи встановлено додаток.',
                 ru: 'Не удалось запустить Stremio. Проверьте, установлено ли приложение.',
                 en: 'Failed to launch Stremio. Make sure the app is installed.'
+            },
+            stremio_error_webview: {
+                uk: 'WebView Lampa заблокував зовнішнє посилання Stremio. Оновіть Lampa APK або дозвольте intent-переходи.',
+                ru: 'WebView Lampa заблокировал внешнюю ссылку Stremio. Обновите Lampa APK или разрешите intent-переходы.',
+                en: 'Lampa WebView blocked the external Stremio link. Update Lampa APK or enable intent handling.'
             }
         });
     }
@@ -105,7 +110,8 @@
             return 'stremio:///detail/' + encodeURIComponent(mediaType) + '/' + encodeURIComponent(imdbId);
         }
 
-        var query = movie.original_title || movie.title || movie.name || movie.original_name || '';
+        var rawQuery = movie.original_title || movie.title || movie.name || movie.original_name || '';
+        var query = typeof rawQuery === 'string' ? rawQuery.replace(/^\s+|\s+$/g, '') : '';
         if (!query) return '';
 
         return 'stremio:///search?search=' + encodeURIComponent(query);
@@ -123,40 +129,114 @@
     }
 
     /**
-     * Trigger external URL via native Android bridge if present.
-     * Returns true if a native bridge method was invoked without throwing.
+     * Check whether Lampa is running inside a native Android APK WebView wrapper.
      */
-    function tryAndroidBridge(url) {
-        try {
-            if (typeof Android !== 'undefined' && Android && typeof Android.openLink === 'function') {
-                Android.openLink(url);
-                return true;
-            }
-            if (typeof AndroidJS !== 'undefined' && AndroidJS && typeof AndroidJS.openLink === 'function') {
-                AndroidJS.openLink(url);
-                return true;
-            }
-        } catch (err) {
-            // Fall through to WebView / Intent fallback
-        }
-        return false;
+    function hasAndroidWrapper() {
+        return (typeof Android !== 'undefined' && Android !== null) ||
+            (typeof AndroidJS !== 'undefined' && AndroidJS !== null);
     }
 
     /**
-     * Navigate to a URL in WebView with an intent:// fallback if stremio:/// is not intercepted.
+     * Trigger external URL via native Android bridge if present.
+     * Returns the bridge method name invoked, or empty string if none succeeded.
      */
-    function openOnAndroidWebView(stremioUrl, intentUrl) {
+    function tryAndroidBridge(url) {
+        var bridgeMethods = [
+            { host: typeof Android !== 'undefined' ? Android : null, method: 'openLink' },
+            { host: typeof AndroidJS !== 'undefined' ? AndroidJS : null, method: 'openLink' },
+            { host: typeof AndroidJS !== 'undefined' ? AndroidJS : null, method: 'openUrl' },
+            { host: typeof AndroidJS !== 'undefined' ? AndroidJS : null, method: 'openExternal' },
+            { host: typeof AndroidJS !== 'undefined' ? AndroidJS : null, method: 'openBrowser' }
+        ];
+
+        for (var i = 0; i < bridgeMethods.length; i++) {
+            var entry = bridgeMethods[i];
+            if (entry.host && typeof entry.host[entry.method] === 'function') {
+                try {
+                    entry.host[entry.method](url);
+                    return entry.method;
+                } catch (err) {
+                    // Try next available bridge method
+                }
+            }
+        }
+        return '';
+    }
+
+    /**
+     * Trigger a custom URL inside a hidden iframe so WebView never navigates
+     * the main Lampa frame to net::ERR_UNKNOWN_URL_SCHEME if unhandled.
+     */
+    function triggerHiddenIframe(url) {
+        if (!document || !document.body || typeof document.createElement !== 'function') {
+            return null;
+        }
+
+        var iframe = document.createElement('iframe');
+        iframe.style.display = 'none';
+        iframe.style.width = '0';
+        iframe.style.height = '0';
+        iframe.style.border = '0';
+        iframe.setAttribute('aria-hidden', 'true');
+        iframe.src = url;
+        document.body.appendChild(iframe);
+        return iframe;
+    }
+
+    /**
+     * Launch Stremio on Android without risking a main-frame net::ERR_UNKNOWN_URL_SCHEME crash.
+     */
+    function openOnAndroid(stremioUrl, intentUrl) {
+        // 1. Native Android APK bridge (never triggers WebView URL navigation)
+        var usedMethod = tryAndroidBridge(stremioUrl);
+        if (usedMethod && usedMethod !== 'openBrowser') return;
+
+        // 2. Standard Android browser (no APK wrapper): navigate directly to intent://
+        if (!hasAndroidWrapper()) {
+            try {
+                window.location.href = intentUrl;
+            } catch (browserErr) {
+                notify(t('stremio_error_launch', 'Failed to launch Stremio. Make sure the app is installed.'));
+            }
+            return;
+        }
+
+        // 3. Inside Android APK WebView: probe via hidden iframes (after a short grace delay
+        //    if openBrowser was invoked) so an unsupported scheme cannot replace Lampa with ERR_UNKNOWN_URL_SCHEME.
         var settled = false;
-        var fallbackTimer = null;
+        var iframes = [];
+        var initialDelay = usedMethod === 'openBrowser' ? 400 : 0;
+        var startTimer = null;
+        var stepTimer = null;
+        var finishTimer = null;
+
+        function removeIframes() {
+            for (var i = 0; i < iframes.length; i++) {
+                var frame = iframes[i];
+                if (frame && frame.parentNode) {
+                    frame.parentNode.removeChild(frame);
+                }
+            }
+            iframes = [];
+        }
 
         function cleanup() {
             settled = true;
-            if (fallbackTimer) {
-                clearTimeout(fallbackTimer);
-                fallbackTimer = null;
+            if (startTimer) {
+                clearTimeout(startTimer);
+                startTimer = null;
+            }
+            if (stepTimer) {
+                clearTimeout(stepTimer);
+                stepTimer = null;
+            }
+            if (finishTimer) {
+                clearTimeout(finishTimer);
+                finishTimer = null;
             }
             window.removeEventListener('blur', onAppLeave);
             document.removeEventListener('visibilitychange', onVisibilityChange);
+            removeIframes();
         }
 
         function onAppLeave() {
@@ -169,31 +249,44 @@
             }
         }
 
-        window.addEventListener('blur', onAppLeave);
-        document.addEventListener('visibilitychange', onVisibilityChange);
-
-        fallbackTimer = setTimeout(function () {
+        function startIframeFallback() {
             if (settled || document.hidden) {
                 cleanup();
                 return;
             }
-            cleanup();
-            try {
-                window.location.href = intentUrl;
-            } catch (err) {
-                notify(t('stremio_error_launch', 'Failed to launch Stremio. Make sure the app is installed.'));
-            }
-        }, 700);
 
-        try {
-            window.location.href = stremioUrl;
-        } catch (err) {
-            cleanup();
-            try {
-                window.location.href = intentUrl;
-            } catch (intentErr) {
-                notify(t('stremio_error_launch', 'Failed to launch Stremio. Make sure the app is installed.'));
-            }
+            var intentFrame = triggerHiddenIframe(intentUrl);
+            if (intentFrame) iframes.push(intentFrame);
+
+            stepTimer = setTimeout(function () {
+                if (settled || document.hidden) {
+                    cleanup();
+                    return;
+                }
+                var schemeFrame = triggerHiddenIframe(stremioUrl);
+                if (schemeFrame) iframes.push(schemeFrame);
+            }, 350);
+
+            finishTimer = setTimeout(function () {
+                if (settled || document.hidden) {
+                    cleanup();
+                    return;
+                }
+                cleanup();
+                notify(t(
+                    'stremio_error_webview',
+                    'Lampa WebView blocked the external Stremio link. Update Lampa APK or enable intent handling.'
+                ));
+            }, 1200);
+        }
+
+        window.addEventListener('blur', onAppLeave);
+        document.addEventListener('visibilitychange', onVisibilityChange);
+
+        if (initialDelay > 0) {
+            startTimer = setTimeout(startIframeFallback, initialDelay);
+        } else {
+            startIframeFallback();
         }
     }
 
@@ -215,12 +308,7 @@
             : false;
 
         if (isAndroid) {
-            var intentUrl = buildAndroidIntentUrl(stremioUrl);
-
-            if (tryAndroidBridge(stremioUrl)) return;
-            if (tryAndroidBridge(intentUrl)) return;
-
-            openOnAndroidWebView(stremioUrl, intentUrl);
+            openOnAndroid(stremioUrl, buildAndroidIntentUrl(stremioUrl));
             return;
         }
 
